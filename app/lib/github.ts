@@ -1,5 +1,5 @@
 /**
- * GitHub GraphQL API - 获取用户 Commit 贡献数据
+ * GitHub API - 获取用户贡献、获星数与仓库数据
  */
 
 import { ProxyAgent, setGlobalDispatcher } from "undici";
@@ -8,7 +8,7 @@ import { ProxyAgent, setGlobalDispatcher } from "undici";
 const proxyUrl = process.env["HTTPS_PROXY"] || process.env["HTTP_PROXY"];
 
 if (proxyUrl) {
-  console.log(`[System] 🛡️ 侦测到代理配置，强制拦截全局 fetch，指向: ${proxyUrl}`);
+  console.log("[System] 🛡️ 已为全局 fetch 配置代理");
   const dispatcher = new ProxyAgent(proxyUrl);
   setGlobalDispatcher(dispatcher);
 } else {
@@ -37,7 +37,7 @@ export interface ContributionCalendar {
 
 /** 用户统计数据 */
 export interface UserStats {
-  /** 总获星数（所有仓库 stargazerCount 之和） */
+  /** 个人仓库获星数，查询本人时还包含其作为 Owner 的组织公开仓库 */
   totalStars: number;
   /** 公开仓库数 */
   publicRepos: number;
@@ -65,8 +65,20 @@ export interface UserStats {
   createdAt: string;
 }
 
+interface StarPage {
+  nodes: ({ id: string; stargazerCount: number } | null)[];
+  pageInfo: { hasNextPage: boolean; endCursor: string | null };
+}
+
+interface StarOwner {
+  id: string;
+  repositories: StarPage;
+}
+
 export interface GitHubContributionResponse {
   user: {
+    id: string;
+    isViewer: boolean;
     name: string | null;
     avatarUrl: string;
     bio: string | null;
@@ -75,10 +87,7 @@ export interface GitHubContributionResponse {
     createdAt: string;
     followers: { totalCount: number };
     following: { totalCount: number };
-    repositories: {
-      totalCount: number;
-      nodes: { stargazerCount: number }[];
-    };
+    repositories: StarPage & { totalCount: number };
     pullRequests: { totalCount: number };
     mergedPullRequests: { totalCount: number };
     issues: { totalCount: number };
@@ -91,22 +100,17 @@ export interface GitHubContributionResponse {
 
 // ===== GraphQL 查询 =====
 
-//totalStars	所有仓库总 star 数（前100个仓库）
-// publicRepos	公开仓库数
-// followers	粉丝数
-// following	关注数
-// pullRequests	总 PR 数
-// mergedPullRequests	被合并的 PR 数
-// issues	总 Issue 数
-// contributedRepos	参与贡献的仓库数
-// bio	用户简介
-// location	所在地
-// company	公司
-// createdAt	注册时间
+const STAR_ORDER = "first: 100, ownerAffiliations: OWNER, orderBy: {field: STARGAZERS, direction: DESC}";
+const STAR_FIELDS = `
+  nodes { id stargazerCount }
+  pageInfo { hasNextPage endCursor }
+`;
 
 const CONTRIBUTIONS_QUERY = `
-  query($username: String!, $from: DateTime, $to: DateTime) {
+  query($username: String!, $from: DateTime, $to: DateTime, $includeStars: Boolean!) {
     user(login: $username) {
+      id
+      isViewer
       name
       avatarUrl
       bio
@@ -115,9 +119,9 @@ const CONTRIBUTIONS_QUERY = `
       createdAt
       followers { totalCount }
       following { totalCount }
-      repositories(first: 100, ownerAffiliations: OWNER, orderBy: {field: STARGAZERS, direction: DESC}) {
+      repositories(${STAR_ORDER}) {
         totalCount
-        nodes { stargazerCount }
+        ... @include(if: $includeStars) { ${STAR_FIELDS} }
       }
       pullRequests { totalCount }
       mergedPullRequests: pullRequests(states: MERGED) { totalCount }
@@ -139,16 +143,140 @@ const CONTRIBUTIONS_QUERY = `
   }
 `;
 
+const STAR_REPOSITORIES_QUERY = `
+  query StarRepositories($ids: [ID!]!, $after: String, $visibility: RepositoryVisibility) {
+    nodes(ids: $ids) {
+      ... on RepositoryOwner {
+        id
+        repositories(${STAR_ORDER}, after: $after, visibility: $visibility) {
+          ${STAR_FIELDS}
+        }
+      }
+    }
+  }
+`;
+
 // ===== API 调用 =====
 
-/**
- * 通过 GitHub GraphQL API 获取用户贡献日历数据
- *
- * @param username - GitHub 用户名
- * @param token - GitHub Personal Access Token（需要 read:user 权限）
- * @param from - 起始日期（可选，默认为过去一年）
- * @param to - 结束日期（可选，默认为今天）
- */
+async function githubGraphQL<T>(
+  token: string,
+  query: string,
+  variables: Record<string, unknown>,
+  { signal, allowPartial = false }: { signal?: AbortSignal; allowPartial?: boolean } = {},
+): Promise<T> {
+  const response = await fetch("https://api.github.com/graphql", {
+    method: "POST",
+    signal,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      "User-Agent": "CommitCraft/1.0",
+    },
+    body: JSON.stringify({ query, variables }),
+  });
+
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(`GitHub API error (${response.status}): ${text}`);
+  }
+
+  const { data, errors } = await response.json() as {
+    data?: T | null;
+    errors?: { message: string }[];
+  };
+  if (!data || (errors?.length && !allowPartial)) {
+    const message = errors?.map(e => e.message).join(", ") || "Missing data";
+    throw new Error(`GitHub GraphQL errors: ${message}`);
+  }
+
+  return data;
+}
+
+interface OrgMembership {
+  state: string;
+  role: string;
+  organization: { node_id: string };
+}
+
+// 此接口返回的是 Token 本人的角色，而非任意被查询用户的角色。
+async function ownedOrganizationIds(token: string, signal: AbortSignal): Promise<string[]> {
+  const ids = new Set<string>();
+  for (let page = 1; ; page++) {
+    const response = await fetch(
+      `https://api.github.com/user/memberships/orgs?state=active&per_page=100&page=${page}`,
+      {
+        signal,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/vnd.github+json",
+          "User-Agent": "CommitCraft/1.0",
+        },
+      },
+    );
+    if (!response.ok) throw new Error(`GitHub memberships: ${response.status}`);
+    const memberships = await response.json() as OrgMembership[];
+    for (const { state, role, organization } of memberships) {
+      if (state === "active" && role === "admin") ids.add(organization.node_id);
+    }
+    if (!response.headers.get("link")?.includes('rel="next"')) break;
+  }
+  return [...ids];
+}
+
+async function countStars(user: StarOwner & { isViewer: boolean }, token: string): Promise<number> {
+  // 限制补充查询的总耗时，组织权限或网络异常不应导致整张卡片不可用。
+  const signal = AbortSignal.timeout(8000);
+  const stars = new Map<string, number>();
+
+  async function fetchPages(ids: string[], visibility?: "PUBLIC", after?: string) {
+    if (signal.aborted) return [];
+    try {
+      // 单个组织不可访问时，GitHub 可同时返回 errors 和其他组织的有效数据。
+      const data = await githubGraphQL<{ nodes: (StarOwner | null)[] }>(
+        token, STAR_REPOSITORIES_QUERY, { ids, visibility, after }, { signal, allowPartial: true },
+      );
+      return data.nodes;
+    } catch {
+      console.warn("[GitHub] 跳过无法读取的仓库分页");
+      return [];
+    }
+  }
+
+  async function collect(owner: StarOwner, visibility?: "PUBLIC") {
+    let page = owner.repositories;
+    while (true) {
+      for (const repo of page.nodes) {
+        if (repo) stars.set(repo.id, repo.stargazerCount);
+      }
+      const { hasNextPage, endCursor } = page.pageInfo;
+      // 按获星数降序，出现零星仓库后无需继续翻页。
+      if (!hasNextPage || !endCursor || page.nodes.at(-1)?.stargazerCount === 0) break;
+      const [next] = await fetchPages([owner.id], visibility, endCursor);
+      if (!next) break;
+      page = next.repositories;
+    }
+  }
+
+  await collect(user);
+  if (user.isViewer && !signal.aborted) {
+    const ids = await ownedOrganizationIds(token, signal).catch(() => {
+      console.warn("[GitHub] 无法确认组织成员身份，仅统计个人仓库");
+      return [];
+    });
+    // 合并请求多个组织的首页；后续页使用各自的游标。
+    const batchSize = 20;
+    for (let i = 0; i < ids.length && !signal.aborted; i += batchSize) {
+      const owners = await fetchPages(ids.slice(i, i + batchSize), "PUBLIC");
+      for (const owner of owners) {
+        if (owner) await collect(owner, "PUBLIC");
+      }
+    }
+  }
+  let total = 0;
+  for (const count of stars.values()) total += count;
+  return total;
+}
+
 export interface FetchContributionsResult {
   calendar: ContributionCalendar;
   avatarUrl: string;
@@ -159,47 +287,21 @@ export async function fetchContributions(
   username: string,
   token: string,
   from?: string,
-  to?: string
+  to?: string,
+  { includeStars = true } = {},
 ): Promise<FetchContributionsResult> {
-  const variables: Record<string, string> = { username };
+  const variables: Record<string, string | boolean> = { username, includeStars };
   if (from) variables.from = new Date(from).toISOString();
   if (to) variables.to = new Date(to).toISOString();
 
-  const response = await fetch("https://api.github.com/graphql", {
-    method: "POST",
-    headers: { 
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-      "User-Agent": "CommitCraft/1.0",
-    },
-    body: JSON.stringify({
-      query: CONTRIBUTIONS_QUERY,
-      variables,
-    }),
-  });
-
-  if (!response.ok) {
-    const text = await response.text();
-    console.log("[GitHub] ❌ 非 200 响应体:", text);
-    throw new Error(`GitHub API error (${response.status}): ${text}`);
-  }
-
-  const json = await response.json();
-  if (json.errors) {
-    console.log("[GitHub] ❌ GraphQL errors:", JSON.stringify(json.errors));
-    throw new Error(
-      `GitHub GraphQL errors: ${json.errors.map((e: { message: string }) => e.message).join(", ")}`
-    );
-  }
-
-  const data = json.data as GitHubContributionResponse;
+  const data = await githubGraphQL<GitHubContributionResponse>(token, CONTRIBUTIONS_QUERY, variables);
 
   if (!data.user) {
     throw new Error(`GitHub user "${username}" not found`);
   }
 
   const user = data.user;
-  const totalStars = user.repositories.nodes.reduce((sum, repo) => sum + repo.stargazerCount, 0);
+  const totalStars = includeStars ? await countStars(user, token) : 0;
 
   return {
     calendar: user.contributionsCollection.contributionCalendar,
@@ -272,34 +374,7 @@ export async function fetchRepoInfo(
   name: string,
   token: string,
 ): Promise<RepoInfo> {
-  const response = await fetch("https://api.github.com/graphql", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-      "User-Agent": "CommitCraft/1.0",
-    },
-    body: JSON.stringify({
-      query: REPO_QUERY,
-      variables: { owner, name },
-    }),
-  });
-
-  if (!response.ok) {
-    const text = await response.text();
-    console.log("[GitHub] ❌ Repo API 非 200:", text);
-    throw new Error(`GitHub API error (${response.status}): ${text}`);
-  }
-
-  const json = await response.json();
-  if (json.errors) {
-    console.log("[GitHub] ❌ Repo GraphQL errors:", JSON.stringify(json.errors));
-    throw new Error(
-      `GitHub GraphQL errors: ${json.errors.map((e: { message: string }) => e.message).join(", ")}`
-    );
-  }
-
-  const data = json.data as GitHubRepoResponse;
+  const data = await githubGraphQL<GitHubRepoResponse>(token, REPO_QUERY, { owner, name });
   if (!data.repository) {
     throw new Error(`Repository "${owner}/${name}" not found`);
   }

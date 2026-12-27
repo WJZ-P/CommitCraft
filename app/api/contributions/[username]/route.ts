@@ -6,7 +6,6 @@ export async function GET(
 ) {
     const url = new URL(request.url);
     console.log("[API] ====== 收到请求 ======");
-    console.log("[API] URL:", url.toString());
 
     const {username} = await params;
     console.log("[API] 解析到 username:", username);
@@ -16,7 +15,6 @@ export async function GET(
     // Token 优先从 query 参数取，其次从环境变量取
     const token = searchParams.get("token") || process.env["GITHUB_TOKEN"] || "";
     console.log("[API] Token 来源:", searchParams.get("token") ? "query param" : process.env["GITHUB_TOKEN"] ? "env GITHUB_TOKEN" : "无");
-    console.log("[API] Token 长度:", token.length, "| 前8位:", token.slice(0, 8) + "...");
 
     if (!token) {
         console.log("[API] ❌ Token 缺失，返回 401");

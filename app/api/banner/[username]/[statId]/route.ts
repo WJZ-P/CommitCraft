@@ -13,11 +13,8 @@ export async function GET(
   request: Request,
   { params }: { params: Promise<{ username: string; statId: string }> },
 ) {
-  let { username, statId } = await params;
-
-  if (statId.endsWith(".svg")) {
-    statId = statId.slice(0, -4);
-  }
+  const { username, statId: rawStatId } = await params;
+  const statId = rawStatId.endsWith(".svg") ? rawStatId.slice(0, -4) : rawStatId;
 
   if (!VALID_STAT_IDS.includes(statId as StatId)) {
     return new Response(
@@ -43,8 +40,10 @@ export async function GET(
   const clampedRotation = Math.max(-90, Math.min(90, isNaN(rotation) ? 0 : rotation));
 
   try {
-    const { calendar, stats } = await fetchContributions(username, token, from, to);
     const sid = statId as StatId;
+    const { calendar, stats } = await fetchContributions(username, token, from, to, {
+      includeStars: sid === "stars",
+    });
     const rawValue = getStatValue(sid, stats, calendar.totalContributions);
     const tier = getTier(sid, rawValue);
     const icon = ICONS[sid] || ICONS.commits;

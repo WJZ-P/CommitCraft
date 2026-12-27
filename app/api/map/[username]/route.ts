@@ -27,7 +27,7 @@ export async function GET(
   const animate = searchParams.get("animate") === "true";
 
   try {
-    const { calendar } = await fetchContributions(username, token, from, to);
+    const { calendar } = await fetchContributions(username, token, from, to, { includeStars: false });
     const assetMap = await preloadMapAssets();
     const svg = generateMapSvg({ weeks: calendar.weeks, interactive: false, animate, assetMap });
 

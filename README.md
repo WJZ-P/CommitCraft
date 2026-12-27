@@ -120,6 +120,8 @@
 
 点击 **CRAFT** 即可生成，每个视图支持 **下载 .SVG** 并提供可复制的 API Endpoint 用于嵌入。
 
+**Stars 统计范围**：查询 `GITHUB_TOKEN` 所属账号时，玩家护照和 Stars 旗帜会在个人仓库的获星数上，加上该账号担任 **Owner** 的所有组织的公开仓库获星数。普通成员、待接受的邀请和组织私有仓库不计入。查询其他账号时只统计其个人仓库。个人仓库数和单仓库卡片不变。
+
 ## 📡 API / 嵌入用法
 
 生成的 SVG 可以通过以下 API 端点直接嵌入到 README 或网页中：
@@ -176,7 +178,7 @@ echo "GITHUB_TOKEN=your_github_token_here" > .env.local
 npm run dev
 ```
 
-> 💡 需要一个 [GitHub Personal Access Token](https://github.com/settings/tokens)（只需 `public_repo` 权限）来获取贡献数据。
+> 💡 请在服务端配置 [GitHub Personal Access Token](https://github.com/settings/tokens)。要统计自己的组织，请使用本人的 Token；经典 Token 建议加上 [`read:org`](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps#available-scopes) 以读取非公开成员关系。若无法读取组织身份，仍会显示个人获星数。不要把 Token 写入公开的嵌入链接。
 
 ## ☁️ 部署
 

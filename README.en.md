@@ -120,6 +120,8 @@ Visit the [live site](https://commit-craft.wjz-p.workers.dev/) and enter:
 
 Click **CRAFT** to generate. Each view supports **downloading as .SVG** and provides a copyable API endpoint for embedding.
 
+**How Stars are counted:** For the account that owns `GITHUB_TOKEN`, the Player Passport and Stars banner add stars from public repositories of every organization where that account is an **Owner** to its personal repository stars. Ordinary memberships, pending invitations and private organization repositories do not count. Other profiles show personal repository stars only. Personal repository counts and individual Repo Cards are unchanged.
+
 ## 📡 API / Embedding
 
 Generated SVGs can be embedded in READMEs or web pages via the following API endpoints:
@@ -176,7 +178,7 @@ echo "GITHUB_TOKEN=your_github_token_here" > .env.local
 npm run dev
 ```
 
-> 💡 You'll need a [GitHub Personal Access Token](https://github.com/settings/tokens) (only `public_repo` scope required) to fetch contribution data.
+> 💡 Configure a [GitHub Personal Access Token](https://github.com/settings/tokens) on the server. To include your organizations, use your own token. For classic tokens, add [`read:org`](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps#available-scopes) to read private memberships. If GitHub does not return membership data, personal stars still appear. Never put your token in a public embed URL.
 
 ## ☁️ Deployment
 
