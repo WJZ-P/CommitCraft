@@ -35,7 +35,7 @@ interface Env {
     };
   };
   GITHUB_TOKEN?: string;
-  STAR_OWNER_ORGS?: Record<string, number[]> | string;
+  STAR_OWNER_ORGS?: Record<string, { userId: number; orgIds: string[] }> | string;
   [key: string]: unknown;
 }
 

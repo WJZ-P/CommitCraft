@@ -79,7 +79,12 @@ interface StarOwner {
   repositories: StarPage;
 }
 
+interface StarOrganization extends StarOwner {
+  databaseId: number;
+}
+
 export interface GitHubContributionResponse {
+  configuredOrgs?: (StarOrganization | null)[];
   user: {
     id: string;
     databaseId: number | null;
@@ -113,7 +118,15 @@ const STAR_FIELDS = `
 `;
 
 const CONTRIBUTIONS_QUERY = `
-  query($username: String!, $from: DateTime, $to: DateTime, $includeStars: Boolean!) {
+  query($username: String!, $from: DateTime, $to: DateTime, $includeStars: Boolean!,
+        $orgIds: [ID!]!, $hasConfiguredOrgs: Boolean!) {
+    configuredOrgs: nodes(ids: $orgIds) @include(if: $hasConfiguredOrgs) {
+      ... on Organization {
+        id
+        databaseId
+        repositories(${STAR_ORDER}, visibility: PUBLIC) { ${STAR_FIELDS} }
+      }
+    }
     user(login: $username) {
       id
       databaseId
@@ -170,7 +183,7 @@ async function githubGraphQL<T>(
   token: string,
   query: string,
   variables: Record<string, unknown>,
-  { signal, allowPartial = false }: { signal?: AbortSignal; allowPartial?: boolean } = {},
+  { signal, partialField }: { signal?: AbortSignal; partialField?: string } = {},
 ): Promise<T> {
   const response = await fetch("https://api.github.com/graphql", {
     method: "POST",
@@ -190,9 +203,12 @@ async function githubGraphQL<T>(
 
   const { data, errors } = await response.json() as {
     data?: T | null;
-    errors?: { message: string }[];
+    errors?: { message: string; path?: (string | number)[] }[];
   };
-  if (!data || (errors?.length && !allowPartial)) {
+  // 独立的仓库分页查询可以接收部分结果；主查询只允许组织字段失败。
+  const partial = partialField === "nodes" ||
+    (partialField && errors?.every(e => e.path?.[0] === partialField));
+  if (!data || (errors?.length && !partial)) {
     const message = errors?.map(e => e.message).join(", ") || "Missing data";
     throw new Error(`GitHub GraphQL errors: ${message}`);
   }
@@ -202,107 +218,59 @@ async function githubGraphQL<T>(
 
 type StarUser = NonNullable<GitHubContributionResponse["user"]>;
 
-interface Organization {
-  id: number;
-  node_id: string;
+interface OwnerConfig {
+  userId: number;
+  orgIds: string[];
+}
+
+// 名称仅用于预选主查询，收到 GitHub 返回的用户数字 ID 后再确认归属。
+function ownerConfig(username: string): OwnerConfig | undefined {
+  const config = process.env["STAR_OWNER_ORGS"];
+  if (!config) return;
+  try {
+    const entry: OwnerConfig | undefined = JSON.parse(config)?.[username.toLowerCase()];
+    if (entry && Number.isSafeInteger(entry.userId) && Array.isArray(entry.orgIds)) {
+      const orgIds = entry.orgIds.filter(id => typeof id === "string" && id.length > 0);
+      if (orgIds.length) return { userId: entry.userId, orgIds: [...new Set(orgIds)] };
+    }
+  } catch {
+    console.warn("[GitHub] STAR_OWNER_ORGS 配置不是有效的 JSON");
+  }
 }
 
 interface OrgMembership {
   state: string;
   role: string;
-  organization: Organization;
+  organization: { id: number; node_id: string };
 }
 
-interface PublicRepo {
-  node_id: string;
-  owner: { id: number };
-  visibility: string;
-  stargazers_count: number;
-}
-
-async function githubRest(url: URL, token: string, signal: AbortSignal) {
-  const headers = {
-    Accept: "application/vnd.github+json",
-    "User-Agent": "CommitCraft/1.0",
-  };
-  const response = await fetch(url.href, {
-    signal, headers: { ...headers, Authorization: `Bearer ${token}` },
-  });
-  // 这两类公开资源也允许匿名访问。不要对 /user 的私有成员接口重试。
-  if (url.pathname.startsWith("/organizations/") && response.status === 403 &&
-      response.headers.get("x-ratelimit-remaining") !== "0" && !response.headers.has("retry-after")) {
-    await response.body?.cancel();
-    return fetch(url.href, { signal, headers });
-  }
-  return response;
-}
-
-async function* restPages<T>(path: string, token: string, signal: AbortSignal) {
-  const url = new URL(`https://api.github.com/${path}`);
-  url.searchParams.set("per_page", "100");
+// 仅查询 Token 本人的角色。权限不足时保留部署者已确认的归属，不猜测其他组织。
+async function* viewerMemberships(token: string, signal: AbortSignal) {
   for (let page = 1; ; page++) {
-    url.searchParams.set("page", String(page));
-    const response = await githubRest(url, token, signal);
-    if (!response.ok) throw new Error(`GitHub REST: ${response.status}`);
-    yield* (await response.json() as T[]);
+    const response = await fetch(
+      `https://api.github.com/user/memberships/orgs?per_page=100&page=${page}`,
+      {
+        signal,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/vnd.github+json",
+          "User-Agent": "CommitCraft/1.0",
+        },
+      },
+    );
+    if (!response.ok) throw new Error(`GitHub memberships: ${response.status}`);
+    yield* (await response.json() as OrgMembership[]);
     if (!response.headers.get("link")?.includes('rel="next"')) break;
   }
 }
 
-// 仅信任部署者确认的数字 ID，避免账号改名或原用户名被他人注册后误计。
-function configuredOwnerOrgs(userId: number | null): Set<number> {
-  const config = process.env["STAR_OWNER_ORGS"];
-  if (!config || userId === null) return new Set();
-  try {
-    const ids = JSON.parse(config)?.[userId];
-    if (Array.isArray(ids)) return new Set(ids.filter(Number.isSafeInteger));
-  } catch {
-    console.warn("[GitHub] STAR_OWNER_ORGS 配置不是有效的 JSON");
-  }
-  return new Set();
-}
-
-async function ownedOrganizations(user: StarUser, token: string, signal: AbortSignal) {
-  const automatic = new Set<string>();
-  const pending = configuredOwnerOrgs(user.databaseId);
-  const confirmed = new Set<number>();
-  let status: UserStats["configuredOrgStatus"] = pending.size ? "complete" : undefined;
-  if (user.isViewer) {
-    // /user/memberships 只代表 Token 本人。明确的角色优先于配置，包括已降级的普通成员。
-    try {
-      for await (const { state, role, organization } of restPages<OrgMembership>(
-        "user/memberships/orgs?state=active", token, signal,
-      )) {
-        const owner = state === "active" && role === "admin";
-        if (pending.delete(organization.id)) {
-          if (owner) confirmed.add(organization.id);
-          else status = "unverified";
-        } else if (owner && !confirmed.has(organization.id)) {
-          automatic.add(organization.node_id);
-        }
-      }
-    } catch {
-      console.warn("[GitHub] 未能读取完整的组织角色，保留已确认的结果");
-    }
-  }
-
-  // 直接核对已登记组织的公开成员，不依赖 Token 能否枚举该用户的组织。
-  for (const id of pending) {
-    try {
-      const url = new URL(`https://api.github.com/organizations/${id}/public_members/${encodeURIComponent(user.login)}`);
-      const response = await githubRest(url, token, signal);
-      if (response.status === 204) confirmed.add(id);
-      else if (response.status === 404 && status !== "unavailable") status = "unverified";
-      else status = "unavailable";
-    } catch {
-      status = "unavailable";
-    }
-  }
-  return { automatic: [...automatic], confirmed, status };
-}
-
-async function countStars(user: StarUser, token: string) {
-  // 限制补充查询的总耗时，组织权限或网络异常不应导致整张卡片不可用。
+async function countStars(
+  user: StarUser,
+  token: string,
+  configuredOrgs: (StarOrganization | null)[] = [],
+  expectedOrgs = 0,
+) {
+  // 仅限制补充请求的耗时；主查询已返回的个人和组织仓库不会因超时丢失。
   const signal = AbortSignal.timeout(8000);
   const seen = new Set<string>();
   let totalStars = 0;
@@ -317,9 +285,9 @@ async function countStars(user: StarUser, token: string) {
     try {
       // 单个组织不可访问时，GitHub 可同时返回 errors 和其他组织的有效数据。
       const data = await githubGraphQL<{ nodes: (StarOwner | null)[] }>(
-        token, STAR_REPOSITORIES_QUERY, { ids, visibility, after }, { signal, allowPartial: true },
+        token, STAR_REPOSITORIES_QUERY, { ids, visibility, after }, { signal, partialField: "nodes" },
       );
-      return data.nodes;
+      return data.nodes ?? [];
     } catch {
       console.warn("[GitHub] 跳过无法读取的仓库分页");
       return [];
@@ -336,36 +304,45 @@ async function countStars(user: StarUser, token: string) {
       // 按获星数降序，出现零星仓库后无需继续翻页。
       if (!hasNextPage || !endCursor || page.nodes.at(-1)?.stargazerCount === 0) break;
       const [next] = await fetchPages([owner.id], visibility, endCursor);
-      if (!next) break;
+      if (!next) return false;
       page = next.repositories;
     }
+    return true;
   }
 
   await collect(user);
   const personalStars = totalStars;
+  const configured = new Map<number, StarOrganization>();
+  for (const org of configuredOrgs) {
+    if (org?.repositories && org.databaseId != null) configured.set(org.databaseId, org);
+  }
   let configuredOrgStatus: UserStats["configuredOrgStatus"];
-  if (!signal.aborted) {
-    const { automatic: ids, confirmed, status } = await ownedOrganizations(user, token, signal);
-    configuredOrgStatus = status;
-    // 配置使用 REST 数字 ID，直接查询公开仓库，不再转换为 GraphQL 节点 ID。
-    for (const id of confirmed) {
-      try {
-        for await (const repo of restPages<PublicRepo>(`organizations/${id}/repos?type=public`, token, signal)) {
-          if (repo.owner.id === id && repo.visibility === "public") {
-            addStars(repo.node_id, repo.stargazers_count);
-          }
+  if (expectedOrgs) configuredOrgStatus = configured.size === expectedOrgs ? "complete" : "unavailable";
+
+  const automatic = new Set<string>();
+  if (user.isViewer && !signal.aborted) {
+    try {
+      for await (const { state, role, organization } of viewerMemberships(token, signal)) {
+        if (state !== "active" || role !== "admin") {
+          if (configured.delete(organization.id)) configuredOrgStatus = "unverified";
+        } else if (!configured.has(organization.id)) {
+          automatic.add(organization.node_id);
         }
-      } catch {
-        configuredOrgStatus = "unavailable";
       }
+    } catch {
+      console.warn("[GitHub] 无法读取完整的组织角色，保留已确认的组织");
     }
-    // 合并请求多个组织的首页；后续页使用各自的游标。
-    const batchSize = 20;
-    for (let i = 0; i < ids.length && !signal.aborted; i += batchSize) {
-      const owners = await fetchPages(ids.slice(i, i + batchSize), "PUBLIC");
-      for (const owner of owners) {
-        if (owner) await collect(owner, "PUBLIC");
-      }
+  }
+
+  for (const org of configured.values()) {
+    if (!(await collect(org, "PUBLIC"))) configuredOrgStatus = "unavailable";
+  }
+  const ids = [...automatic];
+  const batchSize = 20;
+  for (let i = 0; i < ids.length && !signal.aborted; i += batchSize) {
+    const owners = await fetchPages(ids.slice(i, i + batchSize), "PUBLIC");
+    for (const owner of owners) {
+      if (owner) await collect(owner, "PUBLIC");
     }
   }
   return { totalStars, personalStars, organizationStars: totalStars - personalStars, configuredOrgStatus };
@@ -384,19 +361,23 @@ export async function fetchContributions(
   to?: string,
   { includeStars = true } = {},
 ): Promise<FetchContributionsResult> {
-  const variables: Record<string, string | boolean> = { username, includeStars };
-  if (from) variables.from = new Date(from).toISOString();
-  if (to) variables.to = new Date(to).toISOString();
-
-  const data = await githubGraphQL<GitHubContributionResponse>(token, CONTRIBUTIONS_QUERY, variables);
+  const config = includeStars ? ownerConfig(username) : undefined;
+  const data = await githubGraphQL<GitHubContributionResponse>(token, CONTRIBUTIONS_QUERY, {
+    username, includeStars,
+    orgIds: config?.orgIds ?? [],
+    hasConfiguredOrgs: !!config,
+    from: from ? new Date(from).toISOString() : undefined,
+    to: to ? new Date(to).toISOString() : undefined,
+  }, { partialField: "configuredOrgs" });
 
   if (!data.user) {
     throw new Error(`GitHub user "${username}" not found`);
   }
 
   const user = data.user;
+  const match = config && config.userId === user.databaseId;
   const stars = includeStars
-    ? await countStars(user, token)
+    ? await countStars(user, token, match ? data.configuredOrgs ?? [] : [], match ? config.orgIds.length : 0)
     : { totalStars: 0, personalStars: 0, organizationStars: 0 };
 
   return {

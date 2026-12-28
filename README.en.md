@@ -180,7 +180,7 @@ npm run dev
 
 > 💡 Configure a [GitHub Personal Access Token](https://github.com/settings/tokens) on the server, never in a public embed URL. Automatic Owner discovery applies only to the token holder. For classic tokens, enable [`read:org`](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps#available-scopes).
 
-If the token cannot read roles or belongs to a different account, the operator can register confirmed owners under `vars.STAR_OWNER_ORGS` in `wrangler.jsonc` as a map of numeric user IDs to arrays of numeric organization IDs. Use the same JSON in the local environment variable. The fallback requires [public membership](https://docs.github.com/en/rest/orgs/orgs#list-organizations-for-a-user), which alone is not proof of ownership. An explicit member role from GitHub takes precedence. Remove the mapping when ownership changes.
+Operators can register confirmed owners under `vars.STAR_OWNER_ORGS` in `wrangler.jsonc` or use the same JSON in the local environment variable. Each lowercase login maps to a numeric `userId` and an `orgIds` array of GitHub organization `node_id` values. Public repositories are queried with the profile. If role data is unavailable the operator’s mapping is used; explicit non-owner roles and pending invitations are excluded. Update the mapping after a rename or ownership change.
 
 ## ☁️ Deployment
 

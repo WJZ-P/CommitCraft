@@ -180,7 +180,7 @@ npm run dev
 
 > 💡 请在服务端配置 [GitHub Personal Access Token](https://github.com/settings/tokens)，不要写进公开链接。仅对 Token 所属账号自动识别 Owner 角色，经典 Token 建议启用 [`read:org`](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps#available-scopes)。
 
-如果 Token 无法读取角色或属于另一个账号，部署者可在 `wrangler.jsonc` 的 `vars.STAR_OWNER_ORGS` 中登记已确认的 Owner，格式为 `{"用户数字 ID":[组织数字 ID]}`，本地使用同名 JSON 环境变量。仅当该用户仍是[公开成员](https://docs.github.com/en/rest/orgs/orgs#list-organizations-for-a-user)时才会补计。公开成员身份本身不能证明 Owner，GitHub 明确返回普通成员时不计。转让组织后请移除对应配置。
+部署者可在 `wrangler.jsonc` 的 `vars.STAR_OWNER_ORGS` 中登记已核实的 Owner，本地使用同名 JSON 环境变量。键为小写登录名，`userId` 是用户数字 ID，`orgIds` 是组织的 GitHub `node_id` 列表。组织公开仓库与个人数据一起查询。角色接口不可用时采用部署者确认的归属；若 GitHub 明确返回普通成员或待接受邀请则不计。改名或转让组织后请更新配置。
 
 ## ☁️ 部署
 

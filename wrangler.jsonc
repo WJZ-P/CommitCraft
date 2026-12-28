@@ -6,9 +6,9 @@
     "nodejs_compat"
   ],
   "vars": {
-    // 部署者确认的 Owner：GitHub 用户 ID -> 组织 ID。仍需匹配公开成员关系。
+    // 部署者确认的 Owner：登录名、用户数字 ID、组织 GraphQL 节点 ID。
     "STAR_OWNER_ORGS": {
-      "110795301": [373443172] // WJZ-P -> LiteLoaderCC
+      "wjz-p": { "userId": 110795301, "orgIds": ["O_kgDOFkJKZA"] } // LiteLoaderCC
     }
   },
   "main": "./worker/index.ts",
