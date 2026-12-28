@@ -120,7 +120,7 @@ Visit the [live site](https://commit-craft.wjz-p.workers.dev/) and enter:
 
 Click **CRAFT** to generate. Each view supports **downloading as .SVG** and provides a copyable API endpoint for embedding.
 
-**How Stars are counted:** For the account that owns `GITHUB_TOKEN`, the Player Passport and Stars banner add stars from public repositories of every organization where that account is an **Owner** to its personal repository stars. Ordinary memberships, pending invitations and private organization repositories do not count. Other profiles show personal repository stars only. Personal repository counts and individual Repo Cards are unchanged.
+**How Stars are counted:** The Player Passport and Stars banner combine personal stars and stars on public repositories of organizations the user **owns**. Each repository counts once, without changing the personal repository count. Check `stats.personalStars`, `stats.organizationStars` and `stats.totalStars` at `/api/contributions/{username}`.
 
 ## 📡 API / Embedding
 
@@ -178,7 +178,9 @@ echo "GITHUB_TOKEN=your_github_token_here" > .env.local
 npm run dev
 ```
 
-> 💡 Configure a [GitHub Personal Access Token](https://github.com/settings/tokens) on the server. To include your organizations, use your own token. For classic tokens, add [`read:org`](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps#available-scopes) to read private memberships. If GitHub does not return membership data, personal stars still appear. Never put your token in a public embed URL.
+> 💡 Configure a [GitHub Personal Access Token](https://github.com/settings/tokens) on the server, never in a public embed URL. Automatic Owner discovery applies only to the token holder. For classic tokens, enable [`read:org`](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps#available-scopes).
+
+If the token cannot read roles or belongs to a different account, the operator can register confirmed owners under `vars.STAR_OWNER_ORGS` in `wrangler.jsonc` as a map of numeric user IDs to arrays of numeric organization IDs. Use the same JSON in the local environment variable. The fallback requires [public membership](https://docs.github.com/en/rest/orgs/orgs#list-organizations-for-a-user), which alone is not proof of ownership. An explicit member role from GitHub takes precedence. Remove the mapping when ownership changes.
 
 ## ☁️ Deployment
 

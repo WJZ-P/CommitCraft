@@ -120,7 +120,7 @@
 
 点击 **CRAFT** 即可生成，每个视图支持 **下载 .SVG** 并提供可复制的 API Endpoint 用于嵌入。
 
-**Stars 统计范围**：查询 `GITHUB_TOKEN` 所属账号时，玩家护照和 Stars 旗帜会在个人仓库的获星数上，加上该账号担任 **Owner** 的所有组织的公开仓库获星数。普通成员、待接受的邀请和组织私有仓库不计入。查询其他账号时只统计其个人仓库。个人仓库数和单仓库卡片不变。
+**Stars 统计范围**：玩家护照和 Stars 旗帜显示个人仓库与本人担任 **Owner** 的组织公开仓库的获星总数。按仓库 ID 去重，不增加个人仓库数。可在 `/api/contributions/{username}` 的 `stats` 中核对个人（`personalStars`）、组织（`organizationStars`）和总数（`totalStars`）。
 
 ## 📡 API / 嵌入用法
 
@@ -178,7 +178,9 @@ echo "GITHUB_TOKEN=your_github_token_here" > .env.local
 npm run dev
 ```
 
-> 💡 请在服务端配置 [GitHub Personal Access Token](https://github.com/settings/tokens)。要统计自己的组织，请使用本人的 Token；经典 Token 建议加上 [`read:org`](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps#available-scopes) 以读取非公开成员关系。若无法读取组织身份，仍会显示个人获星数。不要把 Token 写入公开的嵌入链接。
+> 💡 请在服务端配置 [GitHub Personal Access Token](https://github.com/settings/tokens)，不要写进公开链接。仅对 Token 所属账号自动识别 Owner 角色，经典 Token 建议启用 [`read:org`](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps#available-scopes)。
+
+如果 Token 无法读取角色或属于另一个账号，部署者可在 `wrangler.jsonc` 的 `vars.STAR_OWNER_ORGS` 中登记已确认的 Owner，格式为 `{"用户数字 ID":[组织数字 ID]}`，本地使用同名 JSON 环境变量。仅当该用户仍是[公开成员](https://docs.github.com/en/rest/orgs/orgs#list-organizations-for-a-user)时才会补计。公开成员身份本身不能证明 Owner，GitHub 明确返回普通成员时不计。转让组织后请移除对应配置。
 
 ## ☁️ 部署
 

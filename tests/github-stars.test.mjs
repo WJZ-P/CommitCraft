@@ -7,8 +7,8 @@ const page = (repos, endCursor = null, totalCount = repos.length) => ({
   pageInfo: { hasNextPage: Boolean(endCursor), endCursor },
   totalCount,
 });
-const membership = (node_id, role = "admin", state = "active") => ({
-  organization: { node_id }, role, state,
+const membership = (node_id, role = "admin", state = "active", id) => ({
+  organization: { node_id, id }, role, state,
 });
 const fetchStats = async (options) =>
   (await fetchContributions("alice", "fake-token", undefined, undefined, options)).stats;
@@ -105,4 +105,79 @@ test("只有普通成员和未接受的 Owner 邀请时不查询组织仓库", a
   ]));
   assert.equal((await fetchStats()).totalStars, 7);
   assert.equal(mock.callCount(), 2);
+});
+
+const configuredUser = { databaseId: 101, login: "Alice" };
+function configureOwners(t, ids = [201, 202]) {
+  const previous = process.env.STAR_OWNER_ORGS;
+  process.env.STAR_OWNER_ORGS = JSON.stringify({ 101: ids });
+  t.after(() => {
+    if (previous === undefined) delete process.env.STAR_OWNER_ORGS;
+    else process.env.STAR_OWNER_ORGS = previous;
+  });
+}
+
+test("非本人查询按配置匹配用户 ID，分页仅统计已配置且公开关联的组织", async (t) => {
+  configureOwners(t);
+  const pages = [];
+  const ids = [];
+  mockGitHub(t, { ...configuredUser, isViewer: false }, (url, vars) => {
+    if (vars) {
+      ids.push(...vars.ids);
+      assert.equal(vars.visibility, "PUBLIC");
+      return Response.json({ data: { nodes: [{ id: "a", repositories: page([["a1", 5]]) }] } });
+    }
+    pages.push(url.href.toLowerCase());
+    if (pages.length === 1) {
+      url.searchParams.set("page", "2");
+      return Response.json([{ id: 203, node_id: "unconfigured" }], {
+        headers: { Link: `<${url}>; rel="next"` },
+      });
+    }
+    return Response.json([{ id: 201, node_id: "a" }]); // 202 未公开关联
+  });
+  const stats = await fetchStats();
+  assert.deepEqual(pages, [1, 2].map(n => `https://api.github.com/users/alice/orgs?per_page=100&page=${n}`));
+  assert.deepEqual(ids, ["a"]);
+  assert.equal(stats.personalStars, 7);
+  assert.equal(stats.organizationStars, 5);
+  assert.equal(stats.totalStars, 12);
+});
+
+test("同名但数据库 ID 不同的用户不继承配置", async (t) => {
+  configureOwners(t);
+  const mock = mockGitHub(t, { ...configuredUser, databaseId: 102, isViewer: false });
+  assert.equal((await fetchStats()).totalStars, 7);
+  assert.equal(mock.callCount(), 1);
+});
+
+test("本人角色查询 403 时使用部署配置与公开成员关系的交集", async (t) => {
+  configureOwners(t);
+  const mock = mockGitHub(t, configuredUser, (url, vars) => {
+    if (url.pathname === "/user/memberships/orgs") return new Response(null, { status: 403 });
+    if (!vars) return Response.json([{ id: 201, node_id: "a" }]);
+    assert.deepEqual(vars.ids, ["a"]);
+    return Response.json({ data: { nodes: [{ id: "a", repositories: page([["a1", 3]]) }] } });
+  });
+  assert.equal((await fetchStats()).totalStars, 10);
+  assert.equal(mock.callCount(), 4);
+});
+
+test("自动确认的 Owner 不重复统计，配置不能覆盖明确的 member 或 pending", async (t) => {
+  configureOwners(t, [201, 202, 203, 204]);
+  const ids = [];
+  mockGitHub(t, configuredUser, (url, vars) => {
+    if (url.pathname === "/user/memberships/orgs") return Response.json([
+      membership("a", "admin", "active", 201), membership("b", "member", "active", 202),
+      membership("c", "admin", "pending", 203),
+    ]);
+    if (!vars) return Response.json(["a", "b", "c", "d"].map((node_id, i) => ({ id: 201 + i, node_id })));
+    ids.push(...vars.ids);
+    const nodes = vars.ids.map(id => ({ id, repositories: page([["shared", 4], [id, 1]]) }));
+    return Response.json({ data: { nodes } });
+  });
+  const stats = await fetchStats();
+  assert.deepEqual(ids.sort(), ["a", "d"]);
+  assert.equal(stats.organizationStars, 6);
+  assert.equal(stats.totalStars, 13);
 });

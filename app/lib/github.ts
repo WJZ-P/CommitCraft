@@ -37,8 +37,10 @@ export interface ContributionCalendar {
 
 /** 用户统计数据 */
 export interface UserStats {
-  /** 个人仓库获星数，查询本人时还包含其作为 Owner 的组织公开仓库 */
+  /** 个人仓库与 Owner 组织公开仓库的获星总数 */
   totalStars: number;
+  personalStars: number;
+  organizationStars: number;
   /** 公开仓库数 */
   publicRepos: number;
   /** 粉丝数 */
@@ -78,6 +80,8 @@ interface StarOwner {
 export interface GitHubContributionResponse {
   user: {
     id: string;
+    databaseId: number | null;
+    login: string;
     isViewer: boolean;
     name: string | null;
     avatarUrl: string;
@@ -110,6 +114,8 @@ const CONTRIBUTIONS_QUERY = `
   query($username: String!, $from: DateTime, $to: DateTime, $includeStars: Boolean!) {
     user(login: $username) {
       id
+      databaseId
+      login
       isViewer
       name
       avatarUrl
@@ -192,41 +198,88 @@ async function githubGraphQL<T>(
   return data;
 }
 
+type StarUser = NonNullable<GitHubContributionResponse["user"]>;
+
+interface Organization {
+  id: number;
+  node_id: string;
+}
+
 interface OrgMembership {
   state: string;
   role: string;
-  organization: { node_id: string };
+  organization: Organization;
 }
 
-// 此接口返回的是 Token 本人的角色，而非任意被查询用户的角色。
-async function ownedOrganizationIds(token: string, signal: AbortSignal): Promise<string[]> {
-  const ids = new Set<string>();
+async function* listOrganizations<T>(path: string, token: string, signal: AbortSignal) {
+  const url = new URL(`https://api.github.com/${path}`);
+  url.searchParams.set("per_page", "100");
   for (let page = 1; ; page++) {
-    const response = await fetch(
-      `https://api.github.com/user/memberships/orgs?state=active&per_page=100&page=${page}`,
-      {
-        signal,
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: "application/vnd.github+json",
-          "User-Agent": "CommitCraft/1.0",
-        },
+    url.searchParams.set("page", String(page));
+    const response = await fetch(url.href, {
+      signal,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/vnd.github+json",
+        "User-Agent": "CommitCraft/1.0",
       },
-    );
+    });
     if (!response.ok) throw new Error(`GitHub memberships: ${response.status}`);
-    const memberships = await response.json() as OrgMembership[];
-    for (const { state, role, organization } of memberships) {
-      if (state === "active" && role === "admin") ids.add(organization.node_id);
-    }
+    yield* (await response.json() as T[]);
     if (!response.headers.get("link")?.includes('rel="next"')) break;
+  }
+}
+
+// 仅信任部署者确认的数字 ID，避免账号改名或原用户名被他人注册后误计。
+function configuredOwnerOrgs(userId: number | null): Set<number> {
+  const config = process.env["STAR_OWNER_ORGS"];
+  if (!config || userId === null) return new Set();
+  try {
+    const ids = JSON.parse(config)?.[userId];
+    if (Array.isArray(ids)) return new Set(ids.filter(Number.isSafeInteger));
+  } catch {
+    console.warn("[GitHub] STAR_OWNER_ORGS 配置不是有效的 JSON");
+  }
+  return new Set();
+}
+
+async function ownedOrganizationIds(user: StarUser, token: string, signal: AbortSignal): Promise<string[]> {
+  const ids = new Set<string>();
+  const configured = configuredOwnerOrgs(user.databaseId);
+  if (user.isViewer) {
+    // /user/memberships 只代表 Token 本人。明确的角色优先于配置，包括已降级的普通成员。
+    try {
+      for await (const { state, role, organization } of listOrganizations<OrgMembership>(
+        "user/memberships/orgs?state=active", token, signal,
+      )) {
+        configured.delete(organization.id);
+        if (state === "active" && role === "admin") ids.add(organization.node_id);
+      }
+    } catch {
+      console.warn("[GitHub] 未能读取完整的组织角色，保留已确认的结果");
+    }
+  }
+
+  // Token 不属于被查询用户或无法读取角色时，配置还必须与当前公开成员关系相符。
+  if (configured.size && !signal.aborted) {
+    try {
+      const path = `users/${encodeURIComponent(user.login)}/orgs`;
+      for await (const org of listOrganizations<Organization>(path, token, signal)) {
+        if (configured.delete(org.id)) ids.add(org.node_id);
+        if (!configured.size) break;
+      }
+    } catch {
+      console.warn("[GitHub] 无法核实公开组织成员关系，跳过未核实的配置");
+    }
   }
   return [...ids];
 }
 
-async function countStars(user: StarOwner & { isViewer: boolean }, token: string): Promise<number> {
+async function countStars(user: StarUser, token: string) {
   // 限制补充查询的总耗时，组织权限或网络异常不应导致整张卡片不可用。
   const signal = AbortSignal.timeout(8000);
-  const stars = new Map<string, number>();
+  const seen = new Set<string>();
+  let totalStars = 0;
 
   async function fetchPages(ids: string[], visibility?: "PUBLIC", after?: string) {
     if (signal.aborted) return [];
@@ -246,7 +299,9 @@ async function countStars(user: StarOwner & { isViewer: boolean }, token: string
     let page = owner.repositories;
     while (true) {
       for (const repo of page.nodes) {
-        if (repo) stars.set(repo.id, repo.stargazerCount);
+        if (!repo || seen.has(repo.id)) continue;
+        seen.add(repo.id);
+        totalStars += repo.stargazerCount;
       }
       const { hasNextPage, endCursor } = page.pageInfo;
       // 按获星数降序，出现零星仓库后无需继续翻页。
@@ -258,11 +313,9 @@ async function countStars(user: StarOwner & { isViewer: boolean }, token: string
   }
 
   await collect(user);
-  if (user.isViewer && !signal.aborted) {
-    const ids = await ownedOrganizationIds(token, signal).catch(() => {
-      console.warn("[GitHub] 无法确认组织成员身份，仅统计个人仓库");
-      return [];
-    });
+  const personalStars = totalStars;
+  if (!signal.aborted) {
+    const ids = await ownedOrganizationIds(user, token, signal);
     // 合并请求多个组织的首页；后续页使用各自的游标。
     const batchSize = 20;
     for (let i = 0; i < ids.length && !signal.aborted; i += batchSize) {
@@ -272,9 +325,7 @@ async function countStars(user: StarOwner & { isViewer: boolean }, token: string
       }
     }
   }
-  let total = 0;
-  for (const count of stars.values()) total += count;
-  return total;
+  return { totalStars, personalStars, organizationStars: totalStars - personalStars };
 }
 
 export interface FetchContributionsResult {
@@ -301,13 +352,15 @@ export async function fetchContributions(
   }
 
   const user = data.user;
-  const totalStars = includeStars ? await countStars(user, token) : 0;
+  const stars = includeStars
+    ? await countStars(user, token)
+    : { totalStars: 0, personalStars: 0, organizationStars: 0 };
 
   return {
     calendar: user.contributionsCollection.contributionCalendar,
     avatarUrl: user.avatarUrl,
     stats: {
-      totalStars,
+      ...stars,
       name: user.name,
       publicRepos: user.repositories.totalCount,
       followers: user.followers.totalCount,

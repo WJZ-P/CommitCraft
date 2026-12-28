@@ -26,7 +26,7 @@ import handler from "vinext/server/app-router-entry";
 
 
 interface Env {
-  ASSETS: Fetcher;
+  ASSETS: { fetch(request: Request): Promise<Response> };
   IMAGES: {
     input(stream: ReadableStream): {
       transform(options: Record<string, unknown>): {
@@ -35,6 +35,7 @@ interface Env {
     };
   };
   GITHUB_TOKEN?: string;
+  STAR_OWNER_ORGS?: Record<string, number[]> | string;
   [key: string]: unknown;
 }
 
@@ -45,6 +46,11 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     if (!envInjected) {
       if (env.GITHUB_TOKEN) process.env["GITHUB_TOKEN"] = env.GITHUB_TOKEN;
+      if (env.STAR_OWNER_ORGS) {
+        process.env["STAR_OWNER_ORGS"] = typeof env.STAR_OWNER_ORGS === "string"
+          ? env.STAR_OWNER_ORGS
+          : JSON.stringify(env.STAR_OWNER_ORGS);
+      }
       envInjected = true;
     }
 

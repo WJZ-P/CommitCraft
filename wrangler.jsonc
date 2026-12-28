@@ -5,6 +5,12 @@
   "compatibility_flags": [
     "nodejs_compat"
   ],
+  "vars": {
+    // 部署者确认的 Owner：GitHub 用户 ID -> 组织 ID。仍需匹配公开成员关系。
+    "STAR_OWNER_ORGS": {
+      "110795301": [373443172] // WJZ-P -> LiteLoaderCC
+    }
+  },
   "main": "./worker/index.ts",
   "assets": {
     "not_found_handling": "none",
