@@ -25,7 +25,7 @@ function mockGitHub(t, overrides, extra) {
   return t.mock.method(globalThis, "fetch", async (url, init) => {
     const variables = init?.body && JSON.parse(init.body).variables;
     if (variables?.username) return Response.json({ data: { user } });
-    return extra(new URL(url), variables);
+    return extra(new URL(url), variables, init.headers);
   }).mock;
 }
 
@@ -108,6 +108,10 @@ test("只有普通成员和未接受的 Owner 邀请时不查询组织仓库", a
 });
 
 const configuredUser = { databaseId: 101, login: "Alice" };
+const repo = (node_id, stargazers_count, id = 201, visibility = "public") => ({
+  owner: { id }, node_id, stargazers_count, visibility,
+});
+
 function configureOwners(t, ids = [201, 202]) {
   const previous = process.env.STAR_OWNER_ORGS;
   process.env.STAR_OWNER_ORGS = JSON.stringify({ 101: ids });
@@ -117,31 +121,33 @@ function configureOwners(t, ids = [201, 202]) {
   });
 }
 
-test("非本人查询按配置匹配用户 ID，分页仅统计已配置且公开关联的组织", async (t) => {
+test("非本人仅统计公开关联组织的自有公开仓库，REST 遇零星仍翻页并去重", async (t) => {
   configureOwners(t);
-  const pages = [];
-  const ids = [];
-  mockGitHub(t, { ...configuredUser, isViewer: false }, (url, vars) => {
-    if (vars) {
-      ids.push(...vars.ids);
-      assert.equal(vars.visibility, "PUBLIC");
-      return Response.json({ data: { nodes: [{ id: "a", repositories: page([["a1", 5]]) }] } });
-    }
-    pages.push(url.href.toLowerCase());
-    if (pages.length === 1) {
+  const requests = [];
+  mockGitHub(t, { ...configuredUser, isViewer: false }, url => {
+    const path = url.pathname.toLowerCase();
+    requests.push(path + url.search);
+    if (path === "/organizations/201/public_members/alice") return new Response(null, { status: 204 });
+    if (path !== "/organizations/201/repos") return new Response(null, { status: 404 });
+    if (url.searchParams.get("page") === "1") {
       url.searchParams.set("page", "2");
-      return Response.json([{ id: 203, node_id: "unconfigured" }], {
-        headers: { Link: `<${url}>; rel="next"` },
-      });
+      return Response.json([
+        repo("a1", 5), repo("foreign", 90, 999), repo("secret", 95, 201, "private"), repo("zero", 0),
+      ], { headers: { Link: `<${url}>; rel="next"` } });
     }
-    return Response.json([{ id: 201, node_id: "a" }]); // 202 未公开关联
+    return Response.json([repo("a1", 5), repo("personal", 7), repo("a2", 3)]);
   });
   const stats = await fetchStats();
-  assert.deepEqual(pages, [1, 2].map(n => `https://api.github.com/users/alice/orgs?per_page=100&page=${n}`));
-  assert.deepEqual(ids, ["a"]);
+  assert.deepEqual(requests.sort(), [
+    "/organizations/201/public_members/alice",
+    "/organizations/201/repos?type=public&per_page=100&page=1",
+    "/organizations/201/repos?type=public&per_page=100&page=2",
+    "/organizations/202/public_members/alice",
+  ]);
   assert.equal(stats.personalStars, 7);
-  assert.equal(stats.organizationStars, 5);
-  assert.equal(stats.totalStars, 12);
+  assert.equal(stats.organizationStars, 8);
+  assert.equal(stats.totalStars, 15);
+  assert.equal(stats.configuredOrgStatus, "unverified");
 });
 
 test("同名但数据库 ID 不同的用户不继承配置", async (t) => {
@@ -152,32 +158,58 @@ test("同名但数据库 ID 不同的用户不继承配置", async (t) => {
 });
 
 test("本人角色查询 403 时使用部署配置与公开成员关系的交集", async (t) => {
-  configureOwners(t);
-  const mock = mockGitHub(t, configuredUser, (url, vars) => {
+  configureOwners(t, [201]);
+  const mock = mockGitHub(t, configuredUser, url => {
     if (url.pathname === "/user/memberships/orgs") return new Response(null, { status: 403 });
-    if (!vars) return Response.json([{ id: 201, node_id: "a" }]);
-    assert.deepEqual(vars.ids, ["a"]);
-    return Response.json({ data: { nodes: [{ id: "a", repositories: page([["a1", 3]]) }] } });
+    if (url.pathname.toLowerCase() === "/organizations/201/public_members/alice") {
+      return new Response(null, { status: 204 });
+    }
+    assert.equal(url.pathname, "/organizations/201/repos");
+    return Response.json([repo("a1", 3)]);
   });
-  assert.equal((await fetchStats()).totalStars, 10);
+  const stats = await fetchStats();
+  assert.equal(stats.totalStars, 10);
+  assert.equal(stats.configuredOrgStatus, "complete");
   assert.equal(mock.callCount(), 4);
 });
 
-test("自动确认的 Owner 不重复统计，配置不能覆盖明确的 member 或 pending", async (t) => {
+test("已确认 Owner 直接读取仓库；排除 member 和 pending，自动与配置的仓库跨接口去重", async (t) => {
   configureOwners(t, [201, 202, 203, 204]);
-  const ids = [];
+  const requests = [];
   mockGitHub(t, configuredUser, (url, vars) => {
     if (url.pathname === "/user/memberships/orgs") return Response.json([
       membership("a", "admin", "active", 201), membership("b", "member", "active", 202),
-      membership("c", "admin", "pending", 203),
+      membership("c", "admin", "pending", 203), membership("auto", "admin", "active", 205),
     ]);
-    if (!vars) return Response.json(["a", "b", "c", "d"].map((node_id, i) => ({ id: 201 + i, node_id })));
-    ids.push(...vars.ids);
-    const nodes = vars.ids.map(id => ({ id, repositories: page([["shared", 4], [id, 1]]) }));
-    return Response.json({ data: { nodes } });
+    requests.push(url.pathname.toLowerCase());
+    if (vars) {
+      assert.deepEqual(vars.ids, ["auto"]);
+      const nodes = [{ id: "auto", repositories: page([["shared", 4], ["auto1", 2]]) }];
+      return Response.json({ data: { nodes } });
+    }
+    if (url.pathname.includes("/public_members/")) return new Response(null, { status: 204 });
+    const id = Number(url.pathname.split("/")[2]);
+    return Response.json([repo("shared", 4, id), repo(`r${id}`, 1, id)]);
   });
   const stats = await fetchStats();
-  assert.deepEqual(ids.sort(), ["a", "d"]);
-  assert.equal(stats.organizationStars, 6);
-  assert.equal(stats.totalStars, 13);
+  assert.deepEqual(requests.sort(), [
+    "/graphql", "/organizations/201/repos", "/organizations/204/public_members/alice", "/organizations/204/repos",
+  ]);
+  assert.equal(stats.organizationStars, 8);
+  assert.equal(stats.totalStars, 15);
+});
+
+test("公开端点鉴权失败可匿名读取；遇到限流不重试且保留个人 Stars", async (t) => {
+  configureOwners(t, [201]);
+  const mock = mockGitHub(t, { ...configuredUser, isViewer: false }, (url, vars, headers) => {
+    if (url.pathname.includes("public_members")) {
+      return new Response(null, { status: headers.Authorization ? 403 : 204 });
+    }
+    return new Response(null, { status: 403, headers: { "Retry-After": "60" } });
+  });
+  const stats = await fetchStats();
+  assert.equal(stats.totalStars, 7);
+  assert.equal(stats.configuredOrgStatus, "unavailable");
+  assert.equal(mock.callCount(), 4);
+  assert.equal(mock.calls[2].arguments[1].headers.Authorization, undefined);
 });

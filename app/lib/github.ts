@@ -41,6 +41,8 @@ export interface UserStats {
   totalStars: number;
   personalStars: number;
   organizationStars: number;
+  /** 仅反映部署配置中公开组织的汇总情况，不公开 Token 的身份或权限。 */
+  configuredOrgStatus?: "complete" | "unverified" | "unavailable";
   /** 公开仓库数 */
   publicRepos: number;
   /** 粉丝数 */
@@ -211,20 +213,37 @@ interface OrgMembership {
   organization: Organization;
 }
 
-async function* listOrganizations<T>(path: string, token: string, signal: AbortSignal) {
+interface PublicRepo {
+  node_id: string;
+  owner: { id: number };
+  visibility: string;
+  stargazers_count: number;
+}
+
+async function githubRest(url: URL, token: string, signal: AbortSignal) {
+  const headers = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "CommitCraft/1.0",
+  };
+  const response = await fetch(url.href, {
+    signal, headers: { ...headers, Authorization: `Bearer ${token}` },
+  });
+  // 这两类公开资源也允许匿名访问。不要对 /user 的私有成员接口重试。
+  if (url.pathname.startsWith("/organizations/") && response.status === 403 &&
+      response.headers.get("x-ratelimit-remaining") !== "0" && !response.headers.has("retry-after")) {
+    await response.body?.cancel();
+    return fetch(url.href, { signal, headers });
+  }
+  return response;
+}
+
+async function* restPages<T>(path: string, token: string, signal: AbortSignal) {
   const url = new URL(`https://api.github.com/${path}`);
   url.searchParams.set("per_page", "100");
   for (let page = 1; ; page++) {
     url.searchParams.set("page", String(page));
-    const response = await fetch(url.href, {
-      signal,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: "application/vnd.github+json",
-        "User-Agent": "CommitCraft/1.0",
-      },
-    });
-    if (!response.ok) throw new Error(`GitHub memberships: ${response.status}`);
+    const response = await githubRest(url, token, signal);
+    if (!response.ok) throw new Error(`GitHub REST: ${response.status}`);
     yield* (await response.json() as T[]);
     if (!response.headers.get("link")?.includes('rel="next"')) break;
   }
@@ -243,36 +262,43 @@ function configuredOwnerOrgs(userId: number | null): Set<number> {
   return new Set();
 }
 
-async function ownedOrganizationIds(user: StarUser, token: string, signal: AbortSignal): Promise<string[]> {
-  const ids = new Set<string>();
-  const configured = configuredOwnerOrgs(user.databaseId);
+async function ownedOrganizations(user: StarUser, token: string, signal: AbortSignal) {
+  const automatic = new Set<string>();
+  const pending = configuredOwnerOrgs(user.databaseId);
+  const confirmed = new Set<number>();
+  let status: UserStats["configuredOrgStatus"] = pending.size ? "complete" : undefined;
   if (user.isViewer) {
     // /user/memberships 只代表 Token 本人。明确的角色优先于配置，包括已降级的普通成员。
     try {
-      for await (const { state, role, organization } of listOrganizations<OrgMembership>(
+      for await (const { state, role, organization } of restPages<OrgMembership>(
         "user/memberships/orgs?state=active", token, signal,
       )) {
-        configured.delete(organization.id);
-        if (state === "active" && role === "admin") ids.add(organization.node_id);
+        const owner = state === "active" && role === "admin";
+        if (pending.delete(organization.id)) {
+          if (owner) confirmed.add(organization.id);
+          else status = "unverified";
+        } else if (owner && !confirmed.has(organization.id)) {
+          automatic.add(organization.node_id);
+        }
       }
     } catch {
       console.warn("[GitHub] 未能读取完整的组织角色，保留已确认的结果");
     }
   }
 
-  // Token 不属于被查询用户或无法读取角色时，配置还必须与当前公开成员关系相符。
-  if (configured.size && !signal.aborted) {
+  // 直接核对已登记组织的公开成员，不依赖 Token 能否枚举该用户的组织。
+  for (const id of pending) {
     try {
-      const path = `users/${encodeURIComponent(user.login)}/orgs`;
-      for await (const org of listOrganizations<Organization>(path, token, signal)) {
-        if (configured.delete(org.id)) ids.add(org.node_id);
-        if (!configured.size) break;
-      }
+      const url = new URL(`https://api.github.com/organizations/${id}/public_members/${encodeURIComponent(user.login)}`);
+      const response = await githubRest(url, token, signal);
+      if (response.status === 204) confirmed.add(id);
+      else if (response.status === 404 && status !== "unavailable") status = "unverified";
+      else status = "unavailable";
     } catch {
-      console.warn("[GitHub] 无法核实公开组织成员关系，跳过未核实的配置");
+      status = "unavailable";
     }
   }
-  return [...ids];
+  return { automatic: [...automatic], confirmed, status };
 }
 
 async function countStars(user: StarUser, token: string) {
@@ -280,6 +306,11 @@ async function countStars(user: StarUser, token: string) {
   const signal = AbortSignal.timeout(8000);
   const seen = new Set<string>();
   let totalStars = 0;
+  function addStars(id: string, count: number) {
+    if (seen.has(id)) return;
+    seen.add(id);
+    totalStars += count;
+  }
 
   async function fetchPages(ids: string[], visibility?: "PUBLIC", after?: string) {
     if (signal.aborted) return [];
@@ -299,9 +330,7 @@ async function countStars(user: StarUser, token: string) {
     let page = owner.repositories;
     while (true) {
       for (const repo of page.nodes) {
-        if (!repo || seen.has(repo.id)) continue;
-        seen.add(repo.id);
-        totalStars += repo.stargazerCount;
+        if (repo) addStars(repo.id, repo.stargazerCount);
       }
       const { hasNextPage, endCursor } = page.pageInfo;
       // 按获星数降序，出现零星仓库后无需继续翻页。
@@ -314,8 +343,22 @@ async function countStars(user: StarUser, token: string) {
 
   await collect(user);
   const personalStars = totalStars;
+  let configuredOrgStatus: UserStats["configuredOrgStatus"];
   if (!signal.aborted) {
-    const ids = await ownedOrganizationIds(user, token, signal);
+    const { automatic: ids, confirmed, status } = await ownedOrganizations(user, token, signal);
+    configuredOrgStatus = status;
+    // 配置使用 REST 数字 ID，直接查询公开仓库，不再转换为 GraphQL 节点 ID。
+    for (const id of confirmed) {
+      try {
+        for await (const repo of restPages<PublicRepo>(`organizations/${id}/repos?type=public`, token, signal)) {
+          if (repo.owner.id === id && repo.visibility === "public") {
+            addStars(repo.node_id, repo.stargazers_count);
+          }
+        }
+      } catch {
+        configuredOrgStatus = "unavailable";
+      }
+    }
     // 合并请求多个组织的首页；后续页使用各自的游标。
     const batchSize = 20;
     for (let i = 0; i < ids.length && !signal.aborted; i += batchSize) {
@@ -325,7 +368,7 @@ async function countStars(user: StarUser, token: string) {
       }
     }
   }
-  return { totalStars, personalStars, organizationStars: totalStars - personalStars };
+  return { totalStars, personalStars, organizationStars: totalStars - personalStars, configuredOrgStatus };
 }
 
 export interface FetchContributionsResult {
