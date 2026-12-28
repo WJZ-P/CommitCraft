@@ -182,6 +182,8 @@ npm run dev
 
 Operators can register confirmed owners under `vars.STAR_OWNER_ORGS` in `wrangler.jsonc` or use the same JSON in the local environment variable. Each lowercase login maps to a numeric `userId` and an `orgIds` array of GitHub organization `node_id` values. Public repositories are queried with the profile. If role data is unavailable the operator’s mapping is used; explicit non-owner roles and pending invitations are excluded. Update the mapping after a rename or ownership change.
 
+If organization data is missing, for example because of a [token lifetime policy](https://docs.github.com/en/organizations/managing-programmatic-access-to-your-organization/setting-a-personal-access-token-policy-for-your-organization), the service checks the registered organization's public membership and counts only public repositories it owns. These public API requests do not send a token and are subject to unauthenticated rate limits.
+
 ## ☁️ Deployment
 
 Built on vinext with native Cloudflare Workers support:

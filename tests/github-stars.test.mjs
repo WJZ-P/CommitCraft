@@ -201,6 +201,7 @@ test("明示的 member 和 pending 排除，自动与配置两种来源去重", 
 test("组织节点为空或非组织时保留可用节点并翻页", async (t) => {
   configureOwners(t, ["a", "b", "c"]);
   const mock = mockGitHub(t, { ...configuredUser, isViewer: false }, (url, vars) => {
+    if (url.pathname === "/users/Alice/orgs") return new Response(null, { status: 429 });
     assert.deepEqual(vars.ids, ["a"]);
     assert.equal(vars.after, "cursor");
     assert.equal(vars.visibility, "PUBLIC");
@@ -213,5 +214,44 @@ test("组织节点为空或非组织时保留可用节点并翻页", async (t) =
   assert.equal(stats.organizationStars, 6);
   assert.equal(stats.totalStars, 13);
   assert.equal(stats.configuredOrgStatus, "unavailable");
+  assert.equal(mock.callCount(), 3);
+});
+
+test("组织 GraphQL 不可用时仅从匿名公开目录核对归属，分页汇总公开自有仓库", async (t) => {
+  configureOwners(t, ["a"]);
+  const calls = [];
+  const repo = (node_id, stargazers_count, id = 201, visibility = "public") =>
+    ({ node_id, stargazers_count, owner: { id }, visibility });
+  mockGitHub(t, { ...configuredUser, isViewer: false }, (url, vars, headers) => {
+    calls.push([url.pathname, headers.Authorization, url.searchParams.get("page")]);
+    if (url.pathname.endsWith("/orgs")) {
+      return Response.json([{ id: 202, node_id: "b", login: "other" }, { id: 201, node_id: "a", login: "org" }]);
+    }
+    assert.equal(url.searchParams.get("type"), "public");
+    if (url.searchParams.get("page") === "1") {
+      url.searchParams.set("page", "2");
+      return Response.json([repo("a1", 4), repo("foreign", 99, 202), repo("private", 90, 201, "private"), repo("zero", 0)],
+        { headers: { Link: `<${url}>; rel="next"` } });
+    }
+    return Response.json([repo("a1", 4), repo("a2", 2)]);
+  }, { configuredOrgs: [null], errors: [{ path: ["configuredOrgs", 0], message: "Token lifetime policy" }] });
+  const stats = await fetchStats();
+  assert.equal(stats.totalStars, 13);
+  assert.equal(stats.organizationStars, 6);
+  assert.equal(stats.configuredOrgStatus, "complete");
+  assert.deepEqual(calls, [
+    ["/users/Alice/orgs", undefined, "1"],
+    ["/orgs/org/repos", undefined, "1"],
+    ["/orgs/org/repos", undefined, "2"],
+  ]);
+});
+
+test("明确非 Owner 时，缺失的组织节点也不能从公开目录补计", async (t) => {
+  configureOwners(t, ["a"]);
+  const mock = mockGitHub(t, configuredUser, () => Response.json([membership("a", "member", "active", 201)]),
+    { configuredOrgs: [null] });
+  const stats = await fetchStats();
+  assert.equal(stats.configuredOrgStatus, "unverified");
+  assert.equal(stats.organizationStars, 0);
   assert.equal(mock.callCount(), 2);
 });

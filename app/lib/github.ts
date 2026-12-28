@@ -210,7 +210,10 @@ async function githubGraphQL<T>(
     (partialField && errors?.every(e => e.path?.[0] === partialField));
   if (!data || (errors?.length && !partial)) {
     const message = errors?.map(e => e.message).join(", ") || "Missing data";
-    throw new Error(`GitHub GraphQL errors: ${message}`);
+    // GitHub 的策略错误有时包含指向部署者个人 Token 设置的专属链接。
+    const safeMessage = message.replace(/https:\/\/github\.com\/settings\/personal-access-tokens\/\d+/g,
+      "https://github.com/settings/personal-access-tokens");
+    throw new Error(`GitHub GraphQL errors: ${safeMessage}`);
   }
 
   return data;
@@ -264,11 +267,40 @@ async function* viewerMemberships(token: string, signal: AbortSignal) {
   }
 }
 
+interface PublicOrganization {
+  id: number;
+  node_id: string;
+  login: string;
+}
+
+interface PublicRepository {
+  node_id: string;
+  visibility: string;
+  owner: { id: number };
+  stargazers_count: number;
+}
+
+// 只查询 GitHub 公开目录，独立于部署 Token，不携带任何认证信息。
+async function* publicPages<T>(path: string, signal: AbortSignal) {
+  const url = new URL(`https://api.github.com/${path}`);
+  url.searchParams.set("per_page", "100");
+  for (let page = 1; ; page++) {
+    url.searchParams.set("page", String(page));
+    const response = await fetch(url.href, {
+      signal,
+      headers: { Accept: "application/vnd.github+json", "User-Agent": "CommitCraft/1.0" },
+    });
+    if (!response.ok) throw new Error(`GitHub public API: ${response.status}`);
+    yield* (await response.json() as T[]);
+    if (!response.headers.get("link")?.includes('rel="next"')) break;
+  }
+}
+
 async function countStars(
   user: StarUser,
   token: string,
   configuredOrgs: (StarOrganization | null)[] = [],
-  expectedOrgs = 0,
+  orgIds: string[] = [],
 ) {
   // 仅限制补充请求的耗时；主查询已返回的个人和组织仓库不会因超时丢失。
   const signal = AbortSignal.timeout(8000);
@@ -313,19 +345,26 @@ async function countStars(
   await collect(user);
   const personalStars = totalStars;
   const configured = new Map<number, StarOrganization>();
-  for (const org of configuredOrgs) {
-    if (org?.repositories && org.databaseId != null) configured.set(org.databaseId, org);
+  const missing = new Set(orgIds);
+  for (const [index, org] of configuredOrgs.entries()) {
+    if (org?.repositories && org.databaseId != null) {
+      configured.set(org.databaseId, org);
+      missing.delete(orgIds[index]);
+    }
   }
-  let configuredOrgStatus: UserStats["configuredOrgStatus"];
-  if (expectedOrgs) configuredOrgStatus = configured.size === expectedOrgs ? "complete" : "unavailable";
+  let configuredOrgStatus: UserStats["configuredOrgStatus"] = orgIds.length ? "complete" : undefined;
 
   const automatic = new Set<string>();
+  const excluded = new Set<number>();
   if (user.isViewer && !signal.aborted) {
     try {
       for await (const { state, role, organization } of viewerMemberships(token, signal)) {
         if (state !== "active" || role !== "admin") {
-          if (configured.delete(organization.id)) configuredOrgStatus = "unverified";
-        } else if (!configured.has(organization.id)) {
+          excluded.add(organization.id);
+          if (configured.delete(organization.id) || missing.delete(organization.node_id)) {
+            configuredOrgStatus = "unverified";
+          }
+        } else if (!configured.has(organization.id) && !missing.has(organization.node_id)) {
           automatic.add(organization.node_id);
         }
       }
@@ -336,6 +375,26 @@ async function countStars(
 
   for (const org of configured.values()) {
     if (!(await collect(org, "PUBLIC"))) configuredOrgStatus = "unavailable";
+  }
+  // 组织可能不接受当前 PAT。只有已登记且仍公开关联的组织可补充公开仓库。
+  if (missing.size) {
+    try {
+      const memberships = `users/${encodeURIComponent(user.login)}/orgs`;
+      for await (const org of publicPages<PublicOrganization>(memberships, signal)) {
+        if (!missing.has(org.node_id) || excluded.has(org.id)) continue;
+        const repos = `orgs/${encodeURIComponent(org.login)}/repos?type=public`;
+        for await (const repo of publicPages<PublicRepository>(repos, signal)) {
+          if (repo.owner.id === org.id && repo.visibility === "public") {
+            addStars(repo.node_id, repo.stargazers_count);
+          }
+        }
+        missing.delete(org.node_id);
+        if (!missing.size) break;
+      }
+      if (missing.size) configuredOrgStatus = "unverified";
+    } catch {
+      configuredOrgStatus = "unavailable";
+    }
   }
   const ids = [...automatic];
   const batchSize = 20;
@@ -377,7 +436,7 @@ export async function fetchContributions(
   const user = data.user;
   const match = config && config.userId === user.databaseId;
   const stars = includeStars
-    ? await countStars(user, token, match ? data.configuredOrgs ?? [] : [], match ? config.orgIds.length : 0)
+    ? await countStars(user, token, match ? data.configuredOrgs ?? [] : [], match ? config.orgIds : [])
     : { totalStars: 0, personalStars: 0, organizationStars: 0 };
 
   return {

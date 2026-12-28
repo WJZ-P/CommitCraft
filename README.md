@@ -182,6 +182,8 @@ npm run dev
 
 部署者可在 `wrangler.jsonc` 的 `vars.STAR_OWNER_ORGS` 中登记已核实的 Owner，本地使用同名 JSON 环境变量。键为小写登录名，`userId` 是用户数字 ID，`orgIds` 是组织的 GitHub `node_id` 列表。组织公开仓库与个人数据一起查询。角色接口不可用时采用部署者确认的归属；若 GitHub 明确返回普通成员或待接受邀请则不计。改名或转让组织后请更新配置。
 
+若组织的 [Token 有效期策略](https://docs.github.com/en/organizations/managing-programmatic-access-to-your-organization/setting-a-personal-access-token-policy-for-your-organization) 等原因导致组织数据缺失，服务会通过 GitHub 公开 API 核对已登记组织的公开成员关系，仅补计该组织自有的公开仓库。此查询不发送 Token，可能受匿名限流影响。
+
 ## ☁️ 部署
 
 项目基于 vinext 构建，原生支持 Cloudflare Workers 部署：
